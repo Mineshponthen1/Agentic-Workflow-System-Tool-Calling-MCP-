@@ -248,7 +248,11 @@ def threshold_check(raw_args: dict) -> dict:
     try:
         args = ThresholdCheckInput(**raw_args)
     except ValidationError as exc:
-        return _invalid("threshold_check", exc)
+        error = _invalid("threshold_check", exc)
+        error["error"] += (" 'amount' must be a plain number such as 12500.0, not text."
+                           " If you don't know the balance yet, call database_query first"
+                           " and use its balance_eur value as the amount.")
+        return error
     return ThresholdCheckOutput(
         label=args.label, amount=args.amount, threshold=args.threshold,
         exceeds_threshold=args.amount > args.threshold,

@@ -19,6 +19,7 @@ Hard budgets on tool steps, model calls and cost stop runaway tasks.
 
 import json
 import operator
+import re
 import time
 from dataclasses import dataclass
 from datetime import date
@@ -81,6 +82,22 @@ def _short(text: str) -> str:
     return text if len(text) <= MAX_RESULT_CHARS else text[:MAX_RESULT_CHARS] + " ...[truncated]"
 
 
+def _tool_call_in_text(text: str) -> tuple[str, dict[str, Any]] | None:
+    """llama3.2 sometimes writes a tool call as plain text instead of a real tool call.
+    If the reply contains {"name": ..., "parameters": ...}, read it as a tool call."""
+    match = re.search(r'\{\s*"name"\s*:', text)
+    if not match:
+        return None
+    try:
+        data, _ = json.JSONDecoder().raw_decode(text[match.start():])
+    except json.JSONDecodeError:
+        return None
+    args = data.get("parameters", data.get("arguments", {}))
+    if not isinstance(data.get("name"), str) or not isinstance(args, dict):
+        return None
+    return data["name"], args
+
+
 @dataclass
 class Agent:
     host: MCPToolHost
@@ -119,7 +136,9 @@ class Agent:
             "cost_usd": state["cost_usd"] + cost,
         }
 
-        if not reply.tool_calls:
+        text_call = None if reply.tool_calls else _tool_call_in_text(reply.content or "")
+
+        if not reply.tool_calls and text_call is None:
             return {
                 **usage, "status": "completed", "final_answer": reply.content.strip(), "pending": None,
                 "messages": state["messages"] + [{"role": "assistant", "content": reply.content}],
@@ -127,18 +146,23 @@ class Agent:
                                       prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens)],
             }
 
-        tc = reply.tool_calls[0]  # one tool per step keeps approvals and step counts exact
+        if reply.tool_calls:
+            tc = reply.tool_calls[0]  # one tool per step keeps approvals and step counts exact
+            name, args = tc.name, tc.arguments
+        else:
+            name, args = text_call  # the model wrote the call as text; treat it as a real call
+
         events = []
         if reply.content.strip():
             events.append(_event("thought", text=reply.content.strip()))
-        events.append(_event("tool_call", tool=tc.name, args=tc.arguments, step=state["steps"] + 1,
+        events.append(_event("tool_call", tool=name, args=args, step=state["steps"] + 1,
                              prompt_tokens=reply.prompt_tokens, completion_tokens=reply.completion_tokens))
         return {
             **usage,
-            "pending": {"name": tc.name, "args": tc.arguments},
+            "pending": {"name": name, "args": args},
             "messages": state["messages"] + [{
                 "role": "assistant", "content": reply.content,
-                "tool_calls": [{"function": {"name": tc.name, "arguments": tc.arguments}}],
+                "tool_calls": [{"function": {"name": name, "arguments": args}}],
             }],
             "trajectory": events,
         }
@@ -148,7 +172,8 @@ class Agent:
         problem, kind = None, None
         if name not in self.host.tool_names:
             available = ", ".join(sorted(self.host.tool_names))
-            problem, kind = f"Tool '{name}' is not available to you. Available tools: {available}.", "unknown_tool"
+            problem, kind = (f"There is no tool called '{name}'. This is not a permission problem: "
+                             f"pick one of these tools instead and try again: {available}."), "unknown_tool"
         elif "__unparseable__" in args:
             problem, kind = f"Your arguments for '{name}' were not valid JSON.", "validation_error"
         elif _signature(name, args) in state["executed"]:
