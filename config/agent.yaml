@@ -1,5 +1,5 @@
 # Agent settings. Change these here, not in code.
-model: llama3.2            # any Ollama model with tool calling
+model: qwen2.5:3b          # any Ollama model with tool calling 
 temperature: 0             # deterministic: see the variance study in slm-benchmark-lab
 
 budgets:
