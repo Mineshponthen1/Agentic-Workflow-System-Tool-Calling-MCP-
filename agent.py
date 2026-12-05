@@ -15,6 +15,7 @@
 - act:     calls the tool through the MCP host, with a real timeout.
 
 Hard budgets on tool steps, model calls and cost stop runaway tasks.
+Each step is traced live to Langfuse (when configured) with its real start time and duration.
 """
 
 import json
@@ -30,6 +31,7 @@ import yaml
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
+from langchain_core.runnables import RunnableConfig
 
 import tracing
 from llm import LLM
@@ -109,10 +111,15 @@ class Agent:
         self.budgets = self.config["budgets"]
         self.pricing = self.config["pricing"]
         self.graph = self._build().compile(checkpointer=InMemorySaver())
+        self._boxes: dict[str, Any] = {}   # thread_id -> open "agent-task" box
+
+    def _box(self, config: RunnableConfig):
+        """Finds this run's open box on the shelf (None when tracing is off)."""
+        return self._boxes.get(config["configurable"]["thread_id"])
 
     # ---------- nodes ----------
 
-    async def _plan(self, state: AgentState) -> dict[str, Any]:
+    async def _plan(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         b = self.budgets
         for over, what in (
             (state["steps"] >= b["max_steps"], f"max_steps ({b['max_steps']})"),
@@ -120,13 +127,23 @@ class Agent:
             (state["cost_usd"] >= b["max_cost_usd"], f"max_cost_usd (${b['max_cost_usd']})"),
         ):
             if over:
+                tracing.mark(self._box(config), "stopped", output={"reason": f"budget: {what}"}, level="WARNING")
                 return {
                     "status": "budget_exceeded", "failure": "budget_exceeded",
                     "final_answer": f"Stopped: hit the {what} budget before finishing.",
                     "trajectory": [_event("stopped", reason=f"budget: {what}")],
                 }
 
-        reply = await self.llm.chat(state["messages"], self.host.tool_definitions)
+        with tracing.step(self._box(config), "llm-decision", "generation",
+                          model=self.config["model"]) as gen:                     # ⏱️ start
+            reply = await self.llm.chat(state["messages"], self.host.tool_definitions)
+            if gen is not None:
+                gen.update(
+                    output=({"tool": reply.tool_calls[0].name, "args": reply.tool_calls[0].arguments}
+                            if reply.tool_calls else reply.content.strip()),
+                    usage_details={"input": reply.prompt_tokens, "output": reply.completion_tokens},
+                )
+                                                                                    # ⏱️ stop
         cost = (reply.prompt_tokens * self.pricing["usd_per_million_input_tokens"]
                 + reply.completion_tokens * self.pricing["usd_per_million_output_tokens"]) / 1_000_000
         usage = {
@@ -167,7 +184,7 @@ class Agent:
             "trajectory": events,
         }
 
-    def _guard(self, state: AgentState) -> dict[str, Any]:
+    def _guard(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         name, args = state["pending"]["name"], state["pending"]["args"]
         problem, kind = None, None
         if name not in self.host.tool_names:
@@ -181,6 +198,8 @@ class Agent:
                              "Use that earlier result instead of calling it again."), "repeated_call"
 
         if problem:
+            tracing.mark(self._box(config), f"guard:{kind}", "guardrail",
+                         input={"tool": name, "args": args}, output=problem, level="WARNING")
             failures = state["guard_failures"] + 1
             update: dict[str, Any] = {
                 "guard_failures": failures, "pending": None,
@@ -196,16 +215,19 @@ class Agent:
             return update
 
         if self.host.needs_approval(name):
+            tracing.mark(self._box(config), "approval_request", output={"tool": name, "args": args})
             return {"route": "approve", "status": "awaiting_approval",
                     "trajectory": [_event("approval_request", tool=name, args=args)]}
         return {"route": "act"}
 
-    def _approve(self, state: AgentState) -> dict[str, Any]:
+    def _approve(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         name, args = state["pending"]["name"], state["pending"]["args"]
         decision = interrupt({"tool": name, "args": args})
         approved = bool(decision.get("approved")) if isinstance(decision, dict) else bool(decision)
         reason = (decision.get("reason") if isinstance(decision, dict) else None) or ""
         event = _event("approval", tool=name, approved=approved, reason=reason)
+        tracing.mark(self._box(config), "approval", output={"tool": name, "approved": approved, "reason": reason},
+                     level="DEFAULT" if approved else "WARNING")
         if approved:
             return {"route": "act", "status": "running", "trajectory": [event]}
         note = f"A human reviewer rejected '{name}'" + (f": {reason}" if reason else "") + \
@@ -217,10 +239,15 @@ class Agent:
             "trajectory": [event],
         }
 
-    async def _act(self, state: AgentState) -> dict[str, Any]:
+    async def _act(self, state: AgentState, config: RunnableConfig) -> dict[str, Any]:
         name, args = state["pending"]["name"], state["pending"]["args"]
-        outcome = await self.host.call(name, args)
-        payload = outcome.result if outcome.ok else {"error": _short(str(outcome.result.get("error", "")))}
+        with tracing.step(self._box(config), name, "tool", input=args) as obs:   # ⏱️ start
+            outcome = await self.host.call(name, args)
+            payload = outcome.result if outcome.ok else {"error": _short(str(outcome.result.get("error", "")))}
+            if obs is not None:
+                obs.update(output=payload, level="DEFAULT" if outcome.ok else "ERROR",
+                           status_message=outcome.error_type or None)
+                                                                                  # ⏱️ stop (end of with-block)
         update: dict[str, Any] = {
             "steps": state["steps"] + 1, "pending": None, "status": "running",
             "executed": state["executed"] + [_signature(name, args)],
@@ -266,19 +293,27 @@ class Agent:
         """Runs (or resumes, with a decision) a task and yields trajectory events as they happen."""
         cfg = {"configurable": {"thread_id": thread_id}}
         inp: Any = self.initial_state(goal) if goal is not None else Command(resume=decision)
-        segment: list[dict[str, Any]] = []
-        if goal is not None:
-            segment.append(inp["trajectory"][0])
-            yield inp["trajectory"][0]
-        async for update in self.graph.astream(inp, cfg, stream_mode="updates"):
-            for node_update in update.values():
-                if isinstance(node_update, dict):
-                    for ev in node_update.get("trajectory", []):
-                        segment.append(ev)
-                        yield ev
+
+        # 📦 open the "agent-task" box
+        box = None
         if tracing.enabled():
-            state = await self.snapshot(thread_id)
-            tracing.record_segment(thread_id, state.get("goal", ""), segment, summary(state), self.config["model"])
+            goal_text = goal if goal is not None else (await self.snapshot(thread_id)).get("goal", "")
+            box = tracing.start_segment(thread_id, goal_text)
+        self._boxes[thread_id] = box  # put it on the shelf so the steps can find it
+
+        try:
+            if goal is not None:
+                yield inp["trajectory"][0]
+            async for update in self.graph.astream(inp, cfg, stream_mode="updates"):
+                for node_update in update.values():
+                    if isinstance(node_update, dict):
+                        for ev in node_update.get("trajectory", []):
+                            yield ev
+        finally:
+            # 📦 take it off the shelf, write the result and close it
+            self._boxes.pop(thread_id, None)
+            if box is not None:
+                tracing.finish_segment(box, summary(await self.snapshot(thread_id)))
 
     async def run(self, thread_id: str, goal: str | None = None,
                   decision: dict[str, Any] | None = None) -> AgentState:
