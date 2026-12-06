@@ -7,7 +7,8 @@
 - plan:    the model reads the goal and everything observed so far, then picks the
            next tool and its arguments, or gives the final answer.
 - guard:   catches the model choosing a tool that does not exist (or that this
-           caller may not see), unparseable arguments, and repeated identical calls.
+           caller may not see), unparseable arguments, repeated identical calls, and a
+           second data-changing call of the same tool in one task (e.g. a duplicate ticket).
            The error goes back to the model so it can correct itself; too many
            guard failures stop the task.
 - approve: state-changing tools (the MCP server marks them not read-only) pause
@@ -196,6 +197,11 @@ class Agent:
         elif _signature(name, args) in state["executed"]:
             problem, kind = (f"You already called '{name}' with these exact arguments. "
                              "Use that earlier result instead of calling it again."), "repeated_call"
+        elif self.host.needs_approval(name) and any(sig.startswith(f"{name}:") for sig in state["executed"]):
+            # Data-changing tools (tickets, emails) run at most once per task. The model sometimes
+            # forgets it already acted and asks again with slightly different wording.
+            problem, kind = (f"You already ran '{name}' in this task. Do not run it again: "
+                             "use the earlier result in your final answer."), "duplicate_action"
 
         if problem:
             tracing.mark(self._box(config), f"guard:{kind}", "guardrail",
